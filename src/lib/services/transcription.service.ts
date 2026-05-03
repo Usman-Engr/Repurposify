@@ -112,20 +112,13 @@ export async function runTranscription(
             throw new Error(`Failed to save transcript: ${updateError.message}`);
         }
 
-        // Update minutes_used quota
+        // CRIT-2 FIX: Atomic quota increment via RPC — prevents race conditions
+        // If 2 transcriptions finish simultaneously, both correctly increment
         const minutesUsed = Math.ceil(transcript.duration_seconds / 60);
-        const { data: quota } = await supabase
-            .from("user_quotas")
-            .select("minutes_used")
-            .eq("user_id", userId)
-            .single();
-
-        if (quota) {
-            await supabase
-                .from("user_quotas")
-                .update({ minutes_used: quota.minutes_used + minutesUsed })
-                .eq("user_id", userId);
-        }
+        await supabase.rpc("increment_minutes_used", {
+            p_user_id: userId,
+            p_minutes: minutesUsed,
+        });
 
         return { success: true, transcript };
     } catch (err) {

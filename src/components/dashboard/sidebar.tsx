@@ -26,6 +26,7 @@ const navItems: NavItem[] = [
     { label: "Dashboard", href: "/dashboard", icon: LayoutDashboard },
     { label: "Projects", href: "/dashboard/projects", icon: FolderOpen },
     { label: "Settings", href: "/dashboard/settings", icon: Settings },
+    { label: "Brand Voice", href: "/dashboard/settings/voice", icon: Zap },
     { label: "Billing", href: "/dashboard/billing", icon: CreditCard },
 ];
 

@@ -6,102 +6,34 @@ import { AlertCircle, Loader2, RefreshCw, Square } from "lucide-react";
 import { UploadZone } from "@/components/upload-zone";
 import { TranscriptEditor } from "@/components/transcript-editor";
 import { AudioPlayer } from "@/components/audio-player";
+import { GenerationPanel } from "@/components/generation-panel";
+import { ResultsDashboard } from "@/components/results-dashboard";
 import { useProjectStatus } from "@/hooks/use-project-status";
 import { updateProject } from "@/lib/actions/projects";
-import { aiConfig } from "@/lib/config/ai.config";
-import type { Project, TranscriptData, TranscriptSegment } from "@/lib/types/database";
+import { fileLimits } from "@/lib/config/app.config";
+import type {
+    Project,
+    TranscriptData,
+    GeneratedContent,
+    BrandVoice,
+} from "@/lib/types/database";
 
 interface WorkspaceClientProps {
     project: Project;
     audioUrl: string | null;
+    brandVoice?: BrandVoice;
 }
 
-// MIME type → valid Groq extension
-const MIME_TO_EXT: Record<string, string> = {
-    "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/mp4": "mp4",
-    "audio/wav": "wav", "audio/x-wav": "wav", "audio/ogg": "ogg",
-    "audio/webm": "webm", "audio/flac": "flac", "audio/m4a": "m4a",
-    "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mp4",
-};
-
-/**
- * Transcribe directly from the browser to Groq.
- * Bypasses our server entirely — no 524 timeout possible.
- */
-async function transcribeClientSide(
-    signedUrl: string,
-    groqKey: string,
-    projectId: string,
-    model: string
-): Promise<void> {
-    // Fetch the audio file in the browser
-    const audioRes = await fetch(signedUrl);
-    if (!audioRes.ok) throw new Error("Failed to fetch audio file");
-
-    const contentType = audioRes.headers.get("content-type") ?? "audio/mpeg";
-    const mimeType = contentType.split(";")[0].trim();
-    const ext = MIME_TO_EXT[mimeType] ?? "mp3";
-    const audioBlob = await audioRes.blob();
-
-    const formData = new FormData();
-    formData.append("file", audioBlob, `audio.${ext}`);
-    formData.append("model", model);
-    formData.append("response_format", "verbose_json");
-    formData.append("timestamp_granularities[]", "segment");
-
-    const groqRes = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${groqKey}` },
-        body: formData,
-    });
-
-    if (!groqRes.ok) {
-        const err = await groqRes.text();
-        throw new Error(`Groq transcription failed: ${groqRes.status} ${err}`);
-    }
-
-    const data = await groqRes.json() as {
-        text: string;
-        segments?: Array<{ start: number; end: number; text: string }>;
-        language?: string;
-        duration?: number;
-    };
-
-    const segments: TranscriptSegment[] = (data.segments ?? []).map((seg, idx) => ({
-        id: `seg_${idx}`,
-        start: seg.start,
-        end: seg.end,
-        text: seg.text.trim(),
-        speaker: null,
-    }));
-
-    if (segments.length === 0 && data.text) {
-        segments.push({ id: "seg_0", start: 0, end: data.duration ?? 0, text: data.text.trim(), speaker: null });
-    }
-
-    // Save transcript to DB via server action
-    await updateProject(projectId, {
-        status: "editing",
-        transcript: {
-            segments,
-            language: data.language ?? "en",
-            duration_seconds: data.duration ?? 0,
-        },
-        source_duration_seconds: Math.round(data.duration ?? 0),
-    });
-}
-
-export function ProjectWorkspaceClient({ project, audioUrl }: WorkspaceClientProps) {
+export function ProjectWorkspaceClient({ project, audioUrl, brandVoice }: WorkspaceClientProps) {
     const router = useRouter();
     const [currentAudioTime, setCurrentAudioTime] = React.useState(0);
     const [isResetting, setIsResetting] = React.useState(false);
-    const [clientTranscribing, setClientTranscribing] = React.useState(false);
-    const [clientError, setClientError] = React.useState<string | null>(null);
+    const [transcriptionError, setTranscriptionError] = React.useState<string | null>(null);
 
     const { status, progress, estimatedTimeRemaining, errorMessage } =
         useProjectStatus(project.id, project.status);
 
-    // Refresh when status reaches a terminal state that needs new server data
+    // Auto-refresh when status transitions to a data-bearing state
     const prevStatusRef = React.useRef(project.status);
     React.useEffect(() => {
         if (prevStatusRef.current !== status) {
@@ -112,66 +44,45 @@ export function ProjectWorkspaceClient({ project, audioUrl }: WorkspaceClientPro
         }
     }, [status, router]);
 
+    /**
+     * CRIT-1 FIX: All transcription goes through server-side /api/transcribe.
+     * No API keys are ever sent to the client.
+     * The server downloads the file directly from Supabase (data-center speed)
+     * and streams it to Groq — much faster than client→server→Groq.
+     */
     async function handleUploadComplete(storagePath: string) {
-        setClientError(null);
-        setClientTranscribing(true);
+        setTranscriptionError(null);
 
         try {
-            // Get Groq key (server validates auth before returning it)
-            const keyRes = await fetch("/api/groq-key");
+            const response = await fetch("/api/transcribe", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ projectId: project.id, storagePath }),
+            });
 
-            if (keyRes.ok) {
-                const { key } = await keyRes.json() as { key: string };
-
-                // Mark as transcribing in DB
-                await updateProject(project.id, { status: "transcribing" });
-
-                // Transcribe directly from browser → Groq (no server hop)
-                await transcribeClientSide(storagePath.startsWith("http")
-                    ? storagePath
-                    : await getSignedUrl(storagePath),
-                    key,
-                    project.id,
-                    aiConfig.transcription.model
-                );
-
-                router.refresh();
-            } else {
-                // No Groq key — fall back to server-side transcription
-                await fetch("/api/transcribe", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ projectId: project.id, storagePath }),
-                });
+            if (!response.ok) {
+                const data = await response.json().catch(() => ({ error: "Transcription request failed" }));
+                throw new Error(data.error || "Transcription request failed");
             }
+
+            // Transcription started — polling hook will track progress
         } catch (err) {
-            const msg = err instanceof Error ? err.message : "Transcription failed";
-            setClientError(msg);
-            await updateProject(project.id, { status: "failed", error_message: msg }).catch(() => { });
-        } finally {
-            setClientTranscribing(false);
+            const msg = err instanceof Error ? err.message : "Failed to start transcription";
+            setTranscriptionError(msg);
+            await updateProject(project.id, {
+                status: "failed",
+                error_message: msg,
+            }).catch(() => {});
         }
     }
 
-    async function getSignedUrl(storagePath: string): Promise<string> {
-        const res = await fetch("/api/signed-url", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ storagePath }),
-        });
-        if (!res.ok) throw new Error("Failed to get signed URL");
-        const { signedUrl } = await res.json() as { signedUrl: string };
-        return signedUrl;
-    }
-
     function handleTranscriptDone() {
-        router.push(`/dashboard/projects/${project.id}`);
         router.refresh();
     }
 
     async function handleReset() {
         setIsResetting(true);
-        setClientError(null);
+        setTranscriptionError(null);
         try {
             await updateProject(project.id, { status: "draft", error_message: null });
             router.refresh();
@@ -180,8 +91,17 @@ export function ProjectWorkspaceClient({ project, audioUrl }: WorkspaceClientPro
         }
     }
 
-    // Show client-side transcribing state
-    const effectiveStatus = clientTranscribing ? "transcribing" : status;
+    function handleGenerationComplete() {
+        router.refresh();
+    }
+
+    const effectiveStatus = status;
+
+    // Accepted formats string from config — not hardcoded
+    const acceptedFormats = fileLimits.acceptedExtensions
+        .map((ext) => ext.replace(".", "").toUpperCase())
+        .join(", ");
+    const maxSize = `${fileLimits.freeMaxMB}MB`;
 
     switch (effectiveStatus) {
         case "draft":
@@ -189,12 +109,12 @@ export function ProjectWorkspaceClient({ project, audioUrl }: WorkspaceClientPro
                 <div className="rounded-xl border border-border bg-card p-4 sm:p-6">
                     <h2 className="text-base font-semibold mb-1">Upload your file</h2>
                     <p className="text-sm text-muted-foreground mb-5">
-                        Supports MP3, MP4, WAV, OGG, WebM, MOV, AVI · Max 500MB
+                        Supports {acceptedFormats} · Max {maxSize}
                     </p>
-                    {clientError && (
+                    {transcriptionError && (
                         <div className="mb-4 flex items-start gap-2 text-sm text-destructive bg-destructive/10 px-3 py-2.5 rounded-lg">
                             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                            <span>{clientError}</span>
+                            <span>{transcriptionError}</span>
                         </div>
                     )}
                     <UploadZone projectId={project.id} onUploadComplete={handleUploadComplete} />
@@ -228,6 +148,11 @@ export function ProjectWorkspaceClient({ project, audioUrl }: WorkspaceClientPro
                             onDone={handleTranscriptDone}
                         />
                     </div>
+                    <GenerationPanel
+                        projectId={project.id}
+                        brandVoice={brandVoice}
+                        onGenerationComplete={handleGenerationComplete}
+                    />
                 </div>
             );
 
@@ -243,13 +168,23 @@ export function ProjectWorkspaceClient({ project, audioUrl }: WorkspaceClientPro
             );
 
         case "completed":
+            if (!project.generated_content) {
+                return <LoadingState message="Loading results..." />;
+            }
             return (
-                <div className="rounded-xl border border-green-500/30 bg-green-500/5 p-8 text-center">
-                    <div className="w-12 h-12 rounded-full bg-green-500/10 flex items-center justify-center mx-auto mb-4">
-                        <span className="text-2xl">✓</span>
-                    </div>
-                    <h2 className="text-lg font-semibold mb-2">Content Ready</h2>
-                    <p className="text-sm text-muted-foreground">Results dashboard coming in Phase 4.</p>
+                <div className="space-y-4">
+                    <ResultsDashboard
+                        generatedContent={project.generated_content as GeneratedContent}
+                        onRegenerate={() =>
+                            updateProject(project.id, { status: "editing" }).then(() => router.refresh())
+                        }
+                    />
+                    {/* HIGH-4 FIX: Allow generating for MORE platforms without losing existing content */}
+                    <GenerationPanel
+                        projectId={project.id}
+                        brandVoice={brandVoice}
+                        onGenerationComplete={handleGenerationComplete}
+                    />
                 </div>
             );
 
@@ -299,8 +234,14 @@ function ProcessingState({
 }) {
     const labels: Record<string, { title: string; description: string }> = {
         uploading: { title: "Uploading your file...", description: "Storing your file securely." },
-        transcribing: { title: "Transcribing audio...", description: "AI is converting your audio to text. This may take a few minutes." },
-        generating: { title: "Generating content...", description: "AI is creating platform-optimized content for all selected platforms." },
+        transcribing: {
+            title: "Transcribing audio...",
+            description: "AI is converting your audio to text. This runs on our servers — you can navigate away safely.",
+        },
+        generating: {
+            title: "Generating content...",
+            description: "AI is creating platform-optimized content for all selected platforms.",
+        },
     };
 
     const label = labels[status] ?? { title: "Processing...", description: "Please wait." };
@@ -357,8 +298,9 @@ function ProcessingState({
                 {isStopping ? "Stopping..." : "Stop processing"}
             </button>
 
+            {/* MED-5 FIX: Accurate message — server-side transcription IS safe to leave */}
             <p className="text-xs text-muted-foreground mt-4">
-                You can safely close this tab — we&apos;ll keep processing in the background.
+                Transcription runs on our servers — you can safely navigate away. Come back anytime to check progress.
             </p>
         </div>
     );

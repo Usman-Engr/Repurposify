@@ -58,11 +58,11 @@ export async function createProject(
             return { error: error.message };
         }
 
-        // Increment projects_used
-        await supabase
-            .from("user_quotas")
-            .update({ projects_used: (quota?.projects_used ?? 0) + 1 })
-            .eq("user_id", user.id);
+        // CRIT-2 FIX: Atomic increment via RPC
+        await supabase.rpc("increment_projects_used", {
+            p_user_id: user.id,
+            p_count: 1,
+        });
 
         revalidatePath("/dashboard");
         return { project: data as Project };
@@ -158,6 +158,15 @@ export async function deleteProject(
     try {
         const { supabase, user } = await getAuthenticatedUser();
 
+        // CRIT-3 FIX: Clean up storage files before deleting project
+        const { data: project } = await supabase
+            .from("projects")
+            .select("source_file_url")
+            .eq("id", id)
+            .eq("user_id", user.id)
+            .single();
+
+        // Delete the project record
         const { error } = await supabase
             .from("projects")
             .delete()
@@ -168,19 +177,32 @@ export async function deleteProject(
             return { error: error.message };
         }
 
-        // Decrement projects_used
-        const { data: quota } = await supabase
-            .from("user_quotas")
-            .select("projects_used")
-            .eq("user_id", user.id)
-            .single();
-
-        if (quota && quota.projects_used > 0) {
-            await supabase
-                .from("user_quotas")
-                .update({ projects_used: quota.projects_used - 1 })
-                .eq("user_id", user.id);
+        // Delete storage files (fire-and-forget — don't block on this)
+        if (project?.source_file_url) {
+            supabase.storage
+                .from("repurposify-uploads")
+                .remove([project.source_file_url])
+                .catch((err) => console.error("Storage cleanup failed:", err));
         }
+
+        // Also try to remove the entire project folder
+        const folderPath = `${user.id}/${id}`;
+        supabase.storage
+            .from("repurposify-uploads")
+            .list(folderPath)
+            .then(({ data: files }) => {
+                if (files && files.length > 0) {
+                    const paths = files.map((f) => `${folderPath}/${f.name}`);
+                    supabase.storage.from("repurposify-uploads").remove(paths);
+                }
+            })
+            .catch(() => {});
+
+        // CRIT-2 FIX: Atomic decrement via RPC
+        await supabase.rpc("increment_projects_used", {
+            p_user_id: user.id,
+            p_count: -1,
+        });
 
         revalidatePath("/dashboard");
         return {};

@@ -29,10 +29,10 @@ export const aiConfig = {
         retryDelayMs: envNumber("AI_TRANSCRIPTION_RETRY_DELAY_MS", 2000),
     },
     generation: {
-        /** Provider: "anthropic" | "openai" */
-        provider: env("AI_GENERATION_PROVIDER", "anthropic"),
-        /** Model identifier */
-        model: env("AI_GENERATION_MODEL", "claude-sonnet-4-20250514"),
+        /** Provider: "gemini" | "anthropic" | "openai" */
+        provider: env("AI_GENERATION_PROVIDER", "gemini"),
+        /** Model identifier — gemini-2.5-flash for free launch, upgrade to claude later */
+        model: env("AI_GENERATION_MODEL", "gemini-2.5-flash"),
         /** Max tokens per generation */
         maxTokens: envNumber("AI_MAX_TOKENS", 4096),
         /** Temperature (0–1) */

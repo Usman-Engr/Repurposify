@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { fileLimits } from "@/lib/config/app.config";
-import { getSignedUploadUrl } from "@/lib/actions/upload";
+import { getSignedUploadUrl, checkUploadQuota } from "@/lib/actions/upload";
 import { updateProject } from "@/lib/actions/projects";
 import { createClient } from "@/utils/supabase/client";
 import { track } from "@/lib/analytics/tracker";
@@ -100,6 +100,14 @@ export function UploadZone({ projectId, onUploadComplete }: UploadZoneProps) {
     setProgress(0);
 
     try {
+      // MED-4 FIX: Check quota BEFORE uploading — block if minutes exhausted
+      const { allowed, reason } = await checkUploadQuota(file.size, "free");
+      if (!allowed) {
+        setError(reason ?? "Upload quota exceeded. Please upgrade your plan.");
+        setUploadState("error");
+        return;
+      }
+
       // Get signed upload URL
       const { signedUrl, storagePath, error: urlError } = await getSignedUploadUrl(
         projectId,

@@ -15,22 +15,28 @@ export default async function DashboardPage() {
     redirect("/login");
   }
 
-  // Fetch projects and quota in parallel
-  const [projectsResult, quotaResult] = await Promise.all([
-    supabase
-      .from("projects")
-      .select("*")
-      .eq("user_id", user.id)
-      .order("updated_at", { ascending: false }),
-    supabase
+  // Fetch projects — this is the critical query
+  const { data: projectsData, error: projectsError } = await supabase
+    .from("projects")
+    .select("*")
+    .eq("user_id", user.id)
+    .order("updated_at", { ascending: false });
+
+  // If projects table doesn't exist, show empty state instead of crashing
+  const projects = (projectsData ?? []) as Project[];
+
+  // Fetch quota — non-critical, use defaults if table doesn't exist
+  let quota: UserQuota | null = null;
+  try {
+    const { data: quotaData } = await supabase
       .from("user_quotas")
       .select("*")
       .eq("user_id", user.id)
-      .single(),
-  ]);
-
-  const projects = (projectsResult.data ?? []) as Project[];
-  const quota = quotaResult.data as UserQuota | null;
+      .single();
+    quota = quotaData as UserQuota | null;
+  } catch {
+    // Table might not exist yet — that's OK
+  }
 
   const completedCount = projects.filter((p) => p.status === "completed").length;
 
@@ -52,6 +58,19 @@ export default async function DashboardPage() {
           Manage your projects and track your usage.
         </p>
       </div>
+
+      {/* DB setup warning */}
+      {projectsError && (
+        <div className="rounded-lg border border-yellow-500/30 bg-yellow-500/5 px-4 py-3 text-sm">
+          <p className="font-medium text-yellow-600 dark:text-yellow-400 mb-1">Database setup required</p>
+          <p className="text-muted-foreground">
+            Run the SQL schema in your Supabase SQL Editor to create the required tables.
+            <span className="block mt-1 font-mono text-xs text-muted-foreground/70">
+              Error: {projectsError.message}
+            </span>
+          </p>
+        </div>
+      )}
 
       {/* Stats */}
       <StatsBar

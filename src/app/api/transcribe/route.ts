@@ -6,6 +6,10 @@
  * Client polls /api/projects/[id]/status for updates.
  */
 
+// HIGH-2 FIX: Allow up to 300s for large file transcription (Vercel Pro limit)
+// Free tier limit is 60s — upgrade Vercel plan for files > 10 min
+export const maxDuration = 300;
+
 import { type NextRequest } from "next/server";
 import { createClient } from "@/utils/supabase/server";
 import { runTranscription } from "@/lib/services/transcription.service";
